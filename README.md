@@ -1,104 +1,65 @@
-# qizec
+# woreg
 
-Use qizec when you want schema guard on XML documents to fail loudly in CI instead of quietly in production.
+HTTP cache behaviour validator: woreg replays requests against your server and shows what a browser or shared cache would actually keep.
 
-Schema guard checks for XML documents (typescript, single file, no dependencies)
+## Why guesswork fails
 
+Caching rules interact. `max-age`, `s-maxage`, `no-cache`, validators and `Vary` each modify the others, and the common belief that `no-cache` means do not store is wrong. It means store, then ask before reusing.
 
-## Documentation
-
-- [Usage guide](./USAGE.md): commands, flags and exit codes
-- [Design notes](./DESIGN.md): scope and the decisions behind the output format
-- [FAQ](./FAQ.md): common questions about schema guard
-- [Changelog](./CHANGELOG.md): what changed in each release
-- [Examples](./EXAMPLES.md): sample inputs and the reports they produce
-- [Releases](https://github.com/tahuq/qizec/releases) and [wiki](https://github.com/tahuq/qizec/wiki)
-
-## The problem
-
-What goes wrong in practice: CDATA sections and escaped text are equivalent after parsing; and separately, an XML declaration's encoding must match the actual bytes.
-
-## Setup
+## Usage
 
 ```sh
-npm install github:tahuq/qizec
+woreg get staging.corp.internal/assets/app.js
 ```
 
-Zero dependencies; requires Node 20 or newer.
-
-## Quick start
-
-```sh
-npx qizec sample.xml
+```
+browser cache     fresh for 1 year, immutable
+shared cache      fresh for 1 year
+revalidation      ETag present, 304 confirmed
+second request    304, 0 bytes of body
+vary              Accept-Encoding
+verdict           suits a fingerprinted filename
 ```
 
-From code:
+It sends the request twice, the second time with the validators from the first, to check that the server really answers 304 instead of merely advertising an ETag.
 
-```ts
-import { run } from "./index";
+## Common findings
 
-process.exitCode = run(["--apply", "sample.xml"]);
-```
+- An HTML entry page cached for a day, so visitors keep loading script names that no longer exist after a deploy.
+- ETags that differ between servers behind one balancer, defeating revalidation.
+- `Vary: User-Agent`, which splits the cache into thousands of copies.
+- `Last-Modified` set to the moment of each response.
 
-Returns 0 if nothing was found, 1 if any check failed, 2 if the input could not be read.
+## Policy by path
 
-## Command-line options
-
-| Option | Effect |
-|---|---|
-| `--json` | emit a JSON array of findings |
-| `--first N` | check only the first N elements |
-| `--no-output` | only the exit status matters |
-| `--apply` | write fixes to a new file |
-
-## Checks
-
-- Whitespace between elements may or may not be significant.
-- External entities can read local files if the parser resolves them (XXE).
-- Namespace prefixes are arbitrary; only the URI identifies the namespace.
-- Attribute order is not significant, so canonical form needs sorting.
-
-## Common questions
-
-**Same input, same output?**
-Yes, byte for byte.
-
-**Does it touch the original XML documents?**
-Never. Fixes, if requested, go to a new file.
-
-
-## Not supported
-
-No automatic repair of broken elements; they are listed instead.
-
-## Reporting issues
-
-Pull requests should add a test that fails before the fix.
-
-## Reference
-
-CDATA sections and escaped text are equivalent after parsing. An XML declaration's encoding must match the actual bytes. Whitespace between elements may or may not be significant. External entities can read local files if the parser resolves them (XXE). Namespace prefixes are arbitrary; only the URI identifies the namespace. Attribute order is not significant, so canonical form needs sorting.
-
-## Example run
+Describe intentions once:
 
 ```
-[WARN] qizec element=1 CDATA sections and escaped text are equivalent after parsing
-[OK] qizec element=2 an XML declaration's encoding must match the actual bytes
-[WARN] qizec element=3 whitespace between elements may or may not be significant
-[WARN] qizec element=4 external entities can read local files if the parser resolve
-[OK] qizec element=5 namespace prefixes are arbitrary; only the URI identifies th
-[FIXABLE] qizec element=6 attribute order is not significant, so canonical form needs 
-[OK] qizec element=7 CDATA sections and escaped text are equivalent after parsing
+/assets/*   immutable 1y
+/           revalidate
+/api/me     private no-store
 ```
 
-## How it is tested
+`woreg check policy.txt --base staging.corp.internal` requests each path and reports every mismatch.
 
-Tests run every check against small inputs and compare the result with a golden file. Regressions get a new golden file.
+## Install
 
-## Principles
+`gleam build` with the Erlang runtime present. No browser is involved; the freshness calculation follows the published caching specification, and `--browser` adds the heuristic lifetime browsers apply when no header is given.
 
-Fails closed; options open it up. Everything is a command-line option. Unclear input is flagged rather than interpreted.
+## Options
 
-## Releases
+`--header` adds request headers, `--compressed` compares encodings, `--hops` follows redirects, and `--explain` prints the arithmetic behind each lifetime, including any `Age` already accumulated at an intermediary.
 
-- 0.1.0 published as a GitHub release.
+## Exit status
+
+0 behaviour matches, 1 mismatches, 2 the server could not be reached.
+
+## Limits
+
+A delivery network may override origin headers through its own configuration, so run the check against the public edge as well as the origin and compare. Service workers can ignore all of this and serve whatever their code decides. A response that was cached under an earlier, over generous policy stays in visitors' browsers until it expires; no server change recalls it, which is the best argument for starting with short lifetimes and lengthening them once names carry a content hash.
+
+## A sensible starting policy
+
+Give files with a content hash in their name a year and mark them immutable. Serve HTML with revalidation so that each visit asks whether it changed, which costs one small round trip. Keep anything personal private and unstored. Images without hashed names sit in between, where a few hours is usually acceptable.
+
+Write those four rules into the policy file first and let the failures tell you which parts of the server configuration disagree. Proxies added later by someone else are caught the same way.
